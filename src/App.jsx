@@ -1,8 +1,8 @@
 
-import { useState, useRef } from 'react'
+import { useState, useRef, useEffect } from 'react'
 import './App.css'
 import { db } from './firebase';
-import { collection, doc, writeBatch, serverTimestamp, getDocs, getDoc } from 'firebase/firestore';
+import { collection, doc, deleteDoc, writeBatch, serverTimestamp, getDocs, getDoc, setDoc, query, where } from 'firebase/firestore';
 import { signInWithEmailAndPassword, signOut } from 'firebase/auth';
 import { auth } from './firebase';
 import { generarHAP } from './utils/generarHAP';
@@ -53,6 +53,12 @@ async function iniciarSesionPrueba(evento) {
 
     setSesionIniciada(true);
 
+   if (datosUsuario.perfil === 'SUPERVISOR') {
+    await cargarBorradoresSupervisor();
+  } else {
+    await cargarMisBorradores(usuario.uid);
+  }
+
     alert(`Sesión iniciada correctamente. Perfil: ${datosUsuario.perfil}`);
 
   } catch (error) {
@@ -64,13 +70,27 @@ async function iniciarSesionPrueba(evento) {
 
   const [pantalla, setPantalla] = useState('inicio')
   const [pagina, setPagina] = useState(1)
+  const [borradorGuardado, setBorradorGuardado] = useState(false);
   const [guardando, setGuardando] = useState(false);
+  const [borradorActualId, setBorradorActualId] = useState(null);
+  const [borradoresSupervisor, setBorradoresSupervisor] = useState([]);
   const [atenciones, setAtenciones] = useState([]);
+  const [borradores, setBorradores] = useState([]);
+
+ useEffect(() => {
+  if (usuarioActual?.uid) {
+    cargarAtenciones();
+    cargarMisBorradores(usuarioActual.uid);
+  }
+}, [usuarioActual]);
+
   const [busqueda, setBusqueda] = useState('');
   const [detalleHAP, setDetalleHAP] = useState(null);
   const [cargandoDetalle, setCargandoDetalle] = useState(false);
   const [cargandoAtenciones, setCargandoAtenciones] = useState(false);
   const bloqueoGuardado = useRef(false);
+
+  const totalBorradores = borradores.length;
 
     const [hap, setHap] = useState({  
     fechaAtencion: '',
@@ -273,7 +293,91 @@ const limpiarFormulario = () => {
 
   
 
-async function guardarBorrador(evento) {
+async function guardarBorradorDigitador() {
+  if (!usuarioActual?.uid) {
+    alert('Debes iniciar sesión para guardar un borrador.');
+    return;
+  }
+
+  try {
+    // Si ya existe un borrador seleccionado, usamos su ID.
+    // Si es un borrador nuevo, generamos un ID automático.
+    const borradorRef = borradorActualId
+      ? doc(db, 'BORRADORES_HAP', borradorActualId)
+      : doc(collection(db, 'BORRADORES_HAP'));
+
+    const datosBorrador = {
+      usuario_digitador: usuarioActual.uid,
+      datosHAP: hap,
+      pagina: pagina,
+      fecha_actualizacion: serverTimestamp()
+    };
+
+    // Solo agregar fecha de creación cuando es un borrador nuevo
+    if (!borradorActualId) {
+      datosBorrador.fecha_creacion = serverTimestamp();
+    }
+
+    await setDoc(borradorRef, datosBorrador, { merge: true });
+
+    // Guardar el ID para que los próximos guardados actualicen este mismo documento
+    setBorradorActualId(borradorRef.id);
+    setBorradorGuardado(true);
+
+    alert('Borrador guardado correctamente.');
+
+    await cargarMisBorradores(usuarioActual.uid);
+
+  } catch (error) {
+    console.error('Error al guardar borrador:', error);
+    alert('No se pudo guardar el borrador.');
+  }
+}
+
+async function cargarBorradorDigitador(idBorrador) {
+  if (!usuarioActual?.uid) {
+    alert('Debes iniciar sesión.');
+    return;
+  }
+
+  if (!idBorrador) {
+    alert('Debes seleccionar un borrador.');
+    return;
+  }
+
+  try {
+    const borradorRef = doc(db, 'BORRADORES_HAP', idBorrador);
+    const borradorSnap = await getDoc(borradorRef);
+
+    if (!borradorSnap.exists()) {
+      alert('El borrador seleccionado no existe.');
+      return;
+    }
+
+    const datos = borradorSnap.data();
+
+    // Verificar que el borrador pertenezca al digitador actual
+    if (datos.usuario_digitador !== usuarioActual.uid) {
+      alert('No tienes permiso para recuperar este borrador.');
+      return;
+    }
+
+    setBorradorActualId(idBorrador);
+    setHap(datos.datosHAP);
+    setPagina(datos.pagina || 1);
+    setPantalla('formulario');
+    setBorradorGuardado(true);
+
+    alert('Borrador recuperado correctamente. Puedes continuar digitando.');
+
+  } catch (error) {
+    console.error('Error al cargar borrador:', error);
+    alert('No se pudo recuperar el borrador.');
+  }
+}
+
+
+  async function guardarBorrador(evento) {
   evento.preventDefault();
 
   if (bloqueoGuardado.current) return;
@@ -403,6 +507,23 @@ async function guardarBorrador(evento) {
     // 9. Guardar todos los documentos en una operación
     await lote.commit();
 
+    // Eliminar el borrador si la HAP definitiva se guardó correctamente
+        if (borradorActualId) {
+          try {
+            await deleteDoc(doc(db, 'BORRADORES_HAP', borradorActualId));
+
+            setBorradorActualId(null);
+            setBorradorGuardado(false);
+
+            await cargarMisBorradores(usuarioActual.uid);
+
+            console.log('Borrador eliminado correctamente.');
+          } catch (error) {
+            console.error('La HAP se guardó, pero no se pudo eliminar el borrador:', error);
+            alert('La HAP se guardó correctamente, pero el borrador no pudo eliminarse.');
+          }
+        }
+
     alert(`HAP guardada correctamente. ID: ${atencionId}`);
 
     limpiarFormulario();
@@ -416,13 +537,15 @@ async function guardarBorrador(evento) {
   }
 }
 
+
 async function cargarAtenciones() {
   setCargandoAtenciones(true);
 
   try {
+
     const [consulta, consultaPacientes] = await Promise.all([
-      getDocs(collection(db, 'ATENCIONES_HAP')),
-      getDocs(collection(db, 'PACIENTES_HAP'))
+        getDocs(collection(db, 'ATENCIONES_HAP')),
+        getDocs(collection(db, 'PACIENTES_HAP'))
     ]);
 
     const pacientes = {};
@@ -446,11 +569,72 @@ async function cargarAtenciones() {
 
     setAtenciones(registros);
 
+    
   } catch (error) {
-    console.error('Error al consultar las HAP:', error);
-    alert('No se pudieron cargar las atenciones.');
+    console.error('Error al consultar las HAP y borradores:', error);
+    alert('No se pudieron cargar las atenciones y borradores.');
   } finally {
     setCargandoAtenciones(false);
+  }
+}
+
+async function cargarMisBorradores(uidDigitador) {
+  if (!uidDigitador) {
+    console.error('No se recibió el UID del digitador.');
+    return;
+  }
+
+  try {
+    const consultaBorradores = query(
+      collection(db, 'BORRADORES_HAP'),
+      where('usuario_digitador', '==', uidDigitador)
+    );
+
+    const resultado = await getDocs(consultaBorradores);
+
+    const listaBorradores = resultado.docs.map((documento) => ({
+      id: documento.id,
+      ...documento.data()
+    }));
+
+    // Ordenar por fecha de actualización, desde el más reciente
+    listaBorradores.sort((a, b) => {
+      const fechaA = a.fecha_actualizacion?.toDate?.() || new Date(0);
+      const fechaB = b.fecha_actualizacion?.toDate?.() || new Date(0);
+      return fechaB - fechaA;
+    });
+
+    setBorradores(listaBorradores);
+
+  } catch (error) {
+    console.error('Error al cargar mis borradores:', error);
+    alert('No se pudieron cargar tus borradores.');
+  }
+}
+
+async function cargarBorradoresSupervisor() {
+  try {
+    const consultaBorradores = collection(db, 'BORRADORES_HAP');
+
+    const resultado = await getDocs(consultaBorradores);
+
+    const listaBorradores = resultado.docs.map((documento) => ({
+      id: documento.id,
+      ...documento.data()
+    }));
+
+    // Ordenar por fecha de actualización, desde el más reciente
+    listaBorradores.sort((a, b) => {
+      const fechaA = a.fecha_actualizacion?.toDate?.() || new Date(0);
+      const fechaB = b.fecha_actualizacion?.toDate?.() || new Date(0);
+      return fechaB - fechaA;
+    });
+
+    setBorradoresSupervisor(listaBorradores);
+
+  } catch (error) {
+    console.error('Error al cargar los borradores del Supervisor:', error);
+    alert('No se pudieron cargar los borradores para supervisión.');
   }
 }
 
@@ -1574,6 +1758,16 @@ if (!sesionIniciada) {
             )}
 
             <div className="acciones-formulario">
+
+            <button
+              type="button"
+              className="boton-secundario"
+              onClick={guardarBorradorDigitador}
+            >
+              GUARDAR BORRADOR
+            </button>
+
+           
               {pagina === 2 && (
                 <button type="button" className="boton-secundario" onClick={() => setPagina(1)}>
                   Página anterior
@@ -1703,6 +1897,91 @@ if (!sesionIniciada) {
       </main>
 
       <footer className="pie">SAMU Maule · Proyecto de Titulación · IPLACEX · 2026</footer>
+    </div>
+  );
+}
+
+if (pantalla === 'borradores') {
+  return (
+    <div className="aplicacion">
+      <header className="encabezado">
+        <div className="identidad">
+          <img
+            src="/insignia-samu.png"
+            alt="Insignia SAMU Región del Maule"
+            className="insignia-samu"
+          />
+          <div>
+            <h1>SAMU MAULE</h1>
+            <p>Mis transcripciones guardadas</p>
+          </div>
+        </div>
+
+        <button
+          className="boton-volver"
+          onClick={() => setPantalla('inicio')}
+        >
+          Volver al inicio
+        </button>
+      </header>
+
+      <main className="contenido">
+        <section className="bienvenida">
+          <p className="etiqueta">TRANSCRIPCIONES PENDIENTES</p>
+          <h2>Mis borradores HAP</h2>
+          <p>
+            Aquí puedes consultar y continuar las transcripciones
+            que guardaste anteriormente.
+          </p>
+        </section>
+
+        {borradores.length === 0 ? (
+          <div className="aviso">
+            <p>No tienes borradores guardados.</p>
+          </div>
+        ) : (
+          <div className="campos">
+            {borradores.map((borrador) => (
+              <article className="tarjeta" key={borrador.id}>
+                <h3>
+                  {borrador.datosHAP?.paciente || 'Paciente sin identificar'}
+                </h3>
+
+                <p>
+                  <strong>Fecha de atención:</strong>{' '}
+                  {borrador.datosHAP?.fechaAtencion || 'No registrada'}
+                </p>
+
+                <p>
+                  <strong>Base:</strong>{' '}
+                  {borrador.datosHAP?.base || 'No registrada'}
+                </p>
+
+                <p>
+                  <strong>Móvil:</strong>{' '}
+                  {borrador.datosHAP?.movil || 'No registrado'}
+                </p>
+
+                <p>
+                  <strong>RUT:</strong>{' '}
+                  {borrador.datosHAP?.rut || 'No registrado'}
+                </p>
+
+                <button
+                  type="button"
+                  onClick={() => cargarBorradorDigitador(borrador.id)}
+                >
+                  Retomar borrador
+                </button>
+              </article>
+            ))}
+          </div>
+        )}
+      </main>
+
+      <footer className="pie">
+        SAMU Maule · Proyecto de Titulación · IPLACEX · 2026
+      </footer>
     </div>
   );
 }
@@ -2175,16 +2454,28 @@ if (pantalla === 'detalle') {
             <p>Sistema de Atención Médica de Urgencia</p>
           </div>
         </div>
-        <div className="acciones-encabezado">
+              <div className="acciones-encabezado">
+
+        <div className="usuario-conectado">
           <span className="estado">Prototipo académico</span>
 
-          <button
-            className="boton-cerrar-sesion"
-            onClick={cerrarSesion}
-          >
-            Cerrar sesión
-          </button>
+          <div className="identificacion-usuario">
+            <strong>{usuarioActual?.nombre}</strong>
+
+            <span className="perfil-usuario">
+              Perfil: {usuarioActual?.perfil}
+            </span>
+          </div>
         </div>
+
+        <button
+          className="boton-cerrar-sesion"
+          onClick={cerrarSesion}
+        >
+          Cerrar sesión
+        </button>
+
+      </div>
       
       </header>
 
@@ -2268,7 +2559,11 @@ if (pantalla === 'detalle') {
             <article className="tarjeta tarjeta-azul">
               <span className="icono">📄</span>
               <h3>Borradores</h3>
-              <p className="numero">0</p>
+              <p className="numero">
+                {usuarioActual?.perfil === 'SUPERVISOR'
+                  ? borradoresSupervisor.length
+                  : totalBorradores}
+              </p>
               <p>Transcripciones pendientes de continuar.</p>
             </article>
 
@@ -2282,7 +2577,7 @@ if (pantalla === 'detalle') {
             <article className="tarjeta tarjeta-verde">
               <span className="icono">✓</span>
               <h3>Registros confirmados</h3>
-              <p className="numero">0</p>
+              <p className="numero">{atenciones.length}</p>
               <p>Transcripciones confirmadas.</p>
             </article>
           </section>
@@ -2302,6 +2597,23 @@ if (pantalla === 'detalle') {
       <span>
         <strong>Nueva transcripción HAP</strong>
         <small>Ingresar información desde una hoja de atención en papel.</small>
+      </span>
+      <span>→</span>
+    </button>
+  )}
+
+      {usuarioActual?.perfil === 'DIGITADOR' && (
+    <button
+      className="atajo-principal"
+      onClick={() => {
+        cargarMisBorradores(usuarioActual.uid);
+        setPantalla('borradores');
+      }}
+    >
+      <span className="atajo-icono">📄</span>
+      <span>
+        <strong>Mis borradores</strong>
+        <small>Consultar y continuar transcripciones guardadas.</small>
       </span>
       <span>→</span>
     </button>
